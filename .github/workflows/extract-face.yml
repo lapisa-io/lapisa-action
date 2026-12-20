@@ -1,0 +1,231 @@
+name: "Lapisa Mode B Reusable Extract Face"
+
+on:
+  workflow_call:
+    inputs:
+      ecosystem:
+        description: "Target ecosystem: python, npm, or go."
+        required: true
+        type: string
+      package:
+        description: "Target package or Go module name."
+        required: true
+        type: string
+      manifest:
+        description: "Repo-relative manifest path."
+        required: false
+        default: ""
+        type: string
+      from-version:
+        description: "Current dependency version."
+        required: false
+        default: ""
+        type: string
+      to-version:
+        description: "Target dependency version."
+        required: false
+        default: ""
+        type: string
+      dry-run:
+        description: "When true, extract and print content_digest without uploading."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  extract-face:
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Verify pull_request trigger and checkout exact PR head commit"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: "Verify clean git worktree and pull_request context"
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          if [ "${EVENT_NAME}" != "pull_request" ] || [ -z "${PR_HEAD_SHA}" ]; then
+            echo "::error::Reusable workflow requires pull_request event with head SHA."
+            exit 1
+          fi
+          actual_sha="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)"
+          if [ "${actual_sha}" != "${PR_HEAD_SHA}" ]; then
+            echo "::error::Checked-out HEAD (${actual_sha}) does not match pull_request.head.sha (${PR_HEAD_SHA})."
+            exit 1
+          fi
+          dirty_status="$(git -C "${GITHUB_WORKSPACE}" status --porcelain)"
+          if [ -n "${dirty_status}" ]; then
+            echo "::error::Git worktree is dirty before static extraction; failing closed."
+            exit 1
+          fi
+
+      - name: "Set up Python for pinned Lapisa CLI"
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: "Install release-pinned Lapisa CLI in isolated runner.temp venv"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}"
+          unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
+          LAPISA_RELEASE_SPEC="depintel==0.5.0"
+          LAPISA_VENV="${RUNNER_TEMP}/lapisa-venv"
+          rm -rf "${LAPISA_VENV}"
+          python3 -I -m venv "${LAPISA_VENV}"
+          "${LAPISA_VENV}/bin/python" -I -m pip install \
+            --no-input \
+            --disable-pip-version-check \
+            "${LAPISA_RELEASE_SPEC}"
+
+      - name: "Run pinned lapisa extract-face and upload usage-face-v1.json"
+        shell: bash
+        env:
+          LAPISA_ECOSYSTEM: ${{ inputs.ecosystem }}
+          LAPISA_PACKAGE: ${{ inputs.package }}
+          LAPISA_MANIFEST: ${{ inputs.manifest }}
+          LAPISA_FROM_VERSION: ${{ inputs.from-version }}
+          LAPISA_TO_VERSION: ${{ inputs.to-version }}
+          LAPISA_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LAPISA_DRY_RUN: ${{ inputs.dry-run }}
+          LAPISA_OUT_PATH: ${{ runner.temp }}/lapisa-usage-face-v1.json
+          LAPISA_RECEIPT_PATH: ${{ runner.temp }}/lapisa-oracle-receipt.json
+        run: |
+          set -euo pipefail
+          set +x
+          cd "${RUNNER_TEMP}"
+          unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
+
+          ORACLE_URL="https://oracle.lapisa.io/v1/oracle/usage-face"
+          ORACLE_AUDIENCE="https://oracle.lapisa.io"
+          LAPISA_BIN="${RUNNER_TEMP}/lapisa-venv/bin/lapisa"
+
+          rm -f "${LAPISA_OUT_PATH}" "${LAPISA_RECEIPT_PATH}"
+          args=(
+            extract-face
+            "${LAPISA_ECOSYSTEM}"
+            "${LAPISA_PACKAGE}"
+            --repo "${GITHUB_WORKSPACE}"
+            --head-sha "${LAPISA_HEAD_SHA}"
+            --out "${LAPISA_OUT_PATH}"
+          )
+          if [ -n "${LAPISA_MANIFEST}" ]; then
+            args+=(--manifest "${LAPISA_MANIFEST}")
+          fi
+          if [ -n "${LAPISA_FROM_VERSION}" ]; then
+            args+=(--from-version "${LAPISA_FROM_VERSION}")
+          fi
+          if [ -n "${LAPISA_TO_VERSION}" ]; then
+            args+=(--to-version "${LAPISA_TO_VERSION}")
+          fi
+          "${LAPISA_BIN}" "${args[@]}"
+
+          digest="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["content_digest"])' "${LAPISA_OUT_PATH}")"
+          echo "Lapisa usage-face-v1 digest: ${digest}"
+
+          if [ "${LAPISA_DRY_RUN}" = "true" ]; then
+            echo "Dry-run enabled: skipping Oracle upload."
+            exit 0
+          fi
+
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::GitHub OIDC token endpoint unavailable (ensure id-token: write; fork PRs do not receive OIDC tokens)."
+            exit 1
+          fi
+          audience_enc="$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${ORACLE_AUDIENCE}")"
+          oidc_json="$(curl --silent --show-error --fail --no-location \
+            -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_enc}")"
+          oidc_token="$(printf '%s' "${oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+          printf '::add-mask::%s\n' "${oidc_token}"
+
+          http_code="$(curl --silent --show-error --no-location -X POST \
+            -H "Content-Type: application/json" \
+            -K <(printf 'header = "Authorization: Bearer %s"\n' "${oidc_token}") \
+            --data-binary "@${LAPISA_OUT_PATH}" \
+            -o "${LAPISA_RECEIPT_PATH}" \
+            -w '%{http_code}' \
+            "${ORACLE_URL}")"
+          if [ "${http_code}" != "202" ] && [ "${http_code}" != "200" ]; then
+            echo "::error::Lapisa Oracle returned HTTP ${http_code} (redirects disabled)."
+            stop_token="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+            echo "::stop-commands::${stop_token}"
+            python3 -I - "${LAPISA_RECEIPT_PATH}" "${http_code}" <<'PY' || true
+          import json
+          import sys
+
+          path, code = sys.argv[1], sys.argv[2]
+          try:
+              with open(path, encoding="utf-8") as fh:
+                  err = json.load(fh)
+          except Exception:
+              raise SystemExit(0)
+          if not isinstance(err, dict):
+              raise SystemExit(0)
+          def _one_line(val: object) -> str:
+              return str(val).replace("\r", " ").replace("\n", " ")
+          code_name = _one_line(err.get("error") or "unknown_error")
+          msg = _one_line(err.get("message") or "")
+          setup_url = _one_line(err.get("setup_url") or "")
+          if setup_url:
+              print(f"Lapisa remediation (HTTP {code}, {code_name}): install or enable the Lapisa GitHub App at {setup_url}", file=sys.stderr)
+          elif msg:
+              print(f"Lapisa remediation (HTTP {code}, {code_name}): {msg}", file=sys.stderr)
+          PY
+            cat "${LAPISA_RECEIPT_PATH}" >&2 || true
+            echo "" >&2
+            echo "::${stop_token}::"
+            exit 1
+          fi
+
+          python3 -I - "${LAPISA_OUT_PATH}" "${LAPISA_RECEIPT_PATH}" "${http_code}" <<'PY'
+          import json
+          import sys
+
+          def _escape_cmd(value: object) -> str:
+              return (
+                  str(value)
+                  .replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              local_face = json.load(fh)
+          with open(sys.argv[2], encoding="utf-8") as fh:
+              receipt = json.load(fh)
+          http_code = sys.argv[3]
+          if not isinstance(receipt, dict):
+              raise SystemExit("Oracle receipt must be a JSON object")
+          if (
+              not local_face.get("content_digest")
+              or receipt.get("content_digest") != local_face.get("content_digest")
+          ):
+              raise SystemExit("Oracle receipt content_digest does not match local usage-face-v1.json")
+          status = receipt.get("status")
+          if http_code == "202":
+              job_id = receipt.get("job_id")
+              if status != "queued" or not job_id:
+                  raise SystemExit("Unexpected HTTP 202 Oracle receipt")
+              print(f"Lapisa Mode B evaluation queued (job_id={_escape_cmd(job_id)}); lapisa-io[bot] will publish asynchronously.")
+              raise SystemExit(0)
+          if status == "skipped":
+              reason = _escape_cmd(receipt.get("reason") or "policy_skipped")
+              print(f"::notice::Lapisa skipped: {reason}")
+              raise SystemExit(0)
+          if status not in ("accepted", "fail_closed"):
+              raise SystemExit("Unexpected Oracle receipt status")
+          print(f"Lapisa Oracle receipt verified: status={_escape_cmd(status)} digest={_escape_cmd(receipt['content_digest'])}")
+          PY

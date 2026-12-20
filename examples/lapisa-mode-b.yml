@@ -1,0 +1,21 @@
+# Lapisa Mode B (Zero-Source-Code-Egress) async 202 reusable workflow caller.
+# Runner-side checkout needs `contents: read` on the runner only — zero write
+# permissions are required in this workflow because `lapisa-io[bot]` publishes
+# Check Runs and sticky PR comments asynchronously after HTTP 202 Accepted.
+# Replace the pinned 40-hex commit SHA below with an approved Lapisa release SHA.
+name: Lapisa Mode B
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  lapisa:
+    uses: lapisa-io/lapisa-action/.github/workflows/extract-face.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      ecosystem: python
+      package: requests
+      manifest: pyproject.toml
