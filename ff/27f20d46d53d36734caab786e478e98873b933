@@ -1,0 +1,39 @@
+.github/workflows/extract-face.yml
+  s_3eb9f49a2282e9::t_f53cba51ea8143 1,34-38,47,68-71,83,88,90-92,95,98-173,193,197,213-221,237,243-244
+.github/workflows/review.yml
+  s_3eb9f49a2282e9::t_0606739f4c8b84 1-372
+README.md
+  s_3eb9f49a2282e9::t_406ececee44379 3,7-11,13-75
+extractor/pyproject.toml
+  s_3eb9f49a2282e9::t_feffefec59ce59 1-18
+extractor/src/lapisa_extract/__init__.py
+  s_3eb9f49a2282e9::t_335314b890481b 1-45
+extractor/src/lapisa_extract/__main__.py
+  s_3eb9f49a2282e9::t_fe196e33e551d6 1-10
+extractor/src/lapisa_extract/cli.py
+  s_3eb9f49a2282e9::t_85ce6e85f9dc40 1-591
+extractor/src/lapisa_extract/go_scan.py
+  s_3eb9f49a2282e9::t_57e86736ecda7c 1-567
+extractor/src/lapisa_extract/manifest_diff.py
+  s_3eb9f49a2282e9::t_f1439989cfa85b 1-998
+extractor/src/lapisa_extract/py_scan.py
+  s_3eb9f49a2282e9::t_b4885bad2c3bcf 1-823
+extractor/tests/test_schema.py
+  s_3eb9f49a2282e9::t_89206100e13745 1-203
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ff27f20d46d53d36734caab786e478e98873b933",
+  "prompts": {},
+  "sessions": {
+    "s_3eb9f49a2282e9": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d42cdcd12ffdIwEPN1sJuGHWo0",
+        "model": "gemini-4-neon-xhigh"
+      },
+      "human_author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
