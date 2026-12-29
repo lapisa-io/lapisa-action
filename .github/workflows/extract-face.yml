@@ -1,4 +1,4 @@
-name: "Lapisa Mode B Reusable Extract Face"
+name: "Lapisa Mode B Reusable Extract Face (Single Target)"
 
 on:
   workflow_call:
@@ -31,6 +31,11 @@ on:
         required: false
         default: false
         type: boolean
+      action-ref:
+        description: "Optional explicit 40-hex lapisa-action commit SHA (fallback for local/dry-run testing when workflow_ref and OIDC are unavailable)."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -39,6 +44,7 @@ permissions:
 jobs:
   extract-face:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: "Verify pull_request trigger and checkout exact PR head commit"
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -59,6 +65,10 @@ jobs:
             echo "::error::Reusable workflow requires pull_request event with head SHA."
             exit 1
           fi
+          if ! [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected 40-char lowercase hex pull_request.head.sha."
+            exit 1
+          fi
           actual_sha="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)"
           if [ "${actual_sha}" != "${PR_HEAD_SHA}" ]; then
             echo "::error::Checked-out HEAD (${actual_sha}) does not match pull_request.head.sha (${PR_HEAD_SHA})."
@@ -70,27 +80,97 @@ jobs:
             exit 1
           fi
 
-      - name: "Set up Python for pinned Lapisa CLI"
+      - name: "Set up Python for zero-dependency Lapisa extractor"
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
-      - name: "Install release-pinned Lapisa CLI in isolated runner.temp venv"
+      - name: "Checkout pinned lapisa-io/lapisa-action extractor into runner.temp"
         shell: bash
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          LAPISA_ACTION_REF: ${{ inputs.action-ref }}
         run: |
           set -euo pipefail
+          set +x
           cd "${RUNNER_TEMP}"
           unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
-          LAPISA_RELEASE_SPEC="depintel==0.5.0"
-          LAPISA_VENV="${RUNNER_TEMP}/lapisa-venv"
-          rm -rf "${LAPISA_VENV}"
-          python3 -I -m venv "${LAPISA_VENV}"
-          "${LAPISA_VENV}/bin/python" -I -m pip install \
-            --no-input \
-            --disable-pip-version-check \
-            "${LAPISA_RELEASE_SPEC}"
 
-      - name: "Run pinned lapisa extract-face and upload usage-face-v1.json"
+          lapisa_ref="$(python3 -I - "${WORKFLOW_REF}" <<'PY'
+          import re, sys
+          ref = sys.argv[1]
+          m = re.fullmatch(
+              r"lapisa-io/lapisa-action/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@([0-9a-f]{40})",
+              ref,
+          )
+          print(m.group(1) if m else "")
+          PY
+          )"
+
+          if [ -z "${lapisa_ref}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            ref_aud_enc="$(python3 -I -c 'import urllib.parse; print(urllib.parse.quote("https://github.com/lapisa-io/lapisa-action", safe=""))')"
+            ref_oidc_json="$(curl --silent --show-error --fail --no-location \
+              --connect-timeout 10 --max-time 30 \
+              -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ref_aud_enc}")"
+            ref_oidc_tok="$(printf '%s' "${ref_oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            printf '::add-mask::%s\n' "${ref_oidc_tok}"
+            lapisa_ref="$(REF_OIDC_TOK="${ref_oidc_tok}" python3 -I -c '
+          import base64, json, os, re
+          tok = os.environ.get("REF_OIDC_TOK", "").strip()
+          parts = tok.split(".")
+          if len(parts) < 2:
+              print("")
+              raise SystemExit(0)
+          pad = "=" * (-len(parts[1]) % 4)
+          try:
+              claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+          except Exception:
+              print("")
+              raise SystemExit(0)
+          jref = str(claims.get("job_workflow_ref") or "") if isinstance(claims, dict) else ""
+          m = re.fullmatch(
+              r"lapisa-io/lapisa-action/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@([0-9a-f]{40})",
+              jref,
+          )
+          print(m.group(1) if m else "")
+          ')"
+          fi
+
+          if [ -z "${lapisa_ref}" ] && [ -n "${LAPISA_ACTION_REF:-}" ]; then
+            if [[ "${LAPISA_ACTION_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              lapisa_ref="${LAPISA_ACTION_REF}"
+            else
+              echo "::error::Invalid action-ref input; expected a 40-char lowercase hex commit SHA."
+              exit 1
+            fi
+          fi
+
+          if ! [[ "${lapisa_ref}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve pinned 40-hex commit SHA for lapisa-io/lapisa-action; pin caller workflow to a full 40-hex SHA or pass a 40-hex action-ref for local/dry-run testing."
+            exit 1
+          fi
+
+          LAPISA_ACTION_DIR="${RUNNER_TEMP}/lapisa-action"
+          rm -rf "${LAPISA_ACTION_DIR}"
+          mkdir -p "${LAPISA_ACTION_DIR}"
+          git -C "${LAPISA_ACTION_DIR}" init --quiet
+          git -C "${LAPISA_ACTION_DIR}" fetch --quiet --depth=1 --no-tags \
+            "https://github.com/lapisa-io/lapisa-action.git" "${lapisa_ref}"
+          git -C "${LAPISA_ACTION_DIR}" checkout --quiet --detach FETCH_HEAD
+
+          checked_sha="$(git -C "${LAPISA_ACTION_DIR}" rev-parse HEAD)"
+          if [ "${checked_sha}" != "${lapisa_ref}" ]; then
+            echo "::error::lapisa-action checkout SHA mismatch (${checked_sha} != ${lapisa_ref})."
+            exit 1
+          fi
+
+          if [ ! -d "${LAPISA_ACTION_DIR}/extractor/src/lapisa_extract" ]; then
+            echo "::error::Checked-out lapisa-action ref does not contain extractor/src/lapisa_extract."
+            exit 1
+          fi
+
+      - name: "Run zero-dependency lapisa_extract single and upload usage-face-v1.json"
         shell: bash
         env:
           LAPISA_ECOSYSTEM: ${{ inputs.ecosystem }}
@@ -110,11 +190,11 @@ jobs:
 
           ORACLE_URL="https://oracle.lapisa.io/v1/oracle/usage-face"
           ORACLE_AUDIENCE="https://oracle.lapisa.io"
-          LAPISA_BIN="${RUNNER_TEMP}/lapisa-venv/bin/lapisa"
+          EXTRACTOR_SRC="${RUNNER_TEMP}/lapisa-action/extractor/src"
 
           rm -f "${LAPISA_OUT_PATH}" "${LAPISA_RECEIPT_PATH}"
           args=(
-            extract-face
+            single
             "${LAPISA_ECOSYSTEM}"
             "${LAPISA_PACKAGE}"
             --repo "${GITHUB_WORKSPACE}"
@@ -130,7 +210,15 @@ jobs:
           if [ -n "${LAPISA_TO_VERSION}" ]; then
             args+=(--to-version "${LAPISA_TO_VERSION}")
           fi
-          "${LAPISA_BIN}" "${args[@]}"
+
+          python3 -I - "${EXTRACTOR_SRC}" "${args[@]}" <<'PY'
+          import runpy
+          import sys
+
+          src_dir = sys.argv.pop(1)
+          sys.path.insert(0, src_dir)
+          runpy.run_module("lapisa_extract", run_name="__main__", alter_sys=True)
+          PY
 
           digest="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["content_digest"])' "${LAPISA_OUT_PATH}")"
           echo "Lapisa usage-face-v1 digest: ${digest}"
@@ -146,12 +234,14 @@ jobs:
           fi
           audience_enc="$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${ORACLE_AUDIENCE}")"
           oidc_json="$(curl --silent --show-error --fail --no-location \
+            --connect-timeout 10 --max-time 30 \
             -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_enc}")"
           oidc_token="$(printf '%s' "${oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
           printf '::add-mask::%s\n' "${oidc_token}"
 
-          http_code="$(curl --silent --show-error --no-location -X POST \
+          http_code="$(curl --silent --show-error --no-location \
+            --connect-timeout 10 --max-time 30 -X POST \
             -H "Content-Type: application/json" \
             -K <(printf 'header = "Authorization: Bearer %s"\n' "${oidc_token}") \
             --data-binary "@${LAPISA_OUT_PATH}" \

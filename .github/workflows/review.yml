@@ -1,0 +1,372 @@
+name: "Lapisa Mode B Auto-Detect Review"
+
+on:
+  workflow_call:
+    inputs:
+      dry-run:
+        description: "When true, extract usage-face-v1 payloads and print digests without uploading."
+        required: false
+        default: false
+        type: boolean
+      max-targets:
+        description: "Maximum number of dependency changes to extract per PR (1..50)."
+        required: false
+        default: 20
+        type: number
+      action-ref:
+        description: "Optional explicit 40-hex lapisa-action commit SHA (fallback for local/dry-run testing when workflow_ref and OIDC are unavailable)."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: "Checkout caller PR head commit with base history"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: "Verify pull_request context, SHAs, and clean git worktree"
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          set +x
+          cd "${RUNNER_TEMP}"
+          unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
+          if [ "${EVENT_NAME}" != "pull_request" ] || [ -z "${PR_HEAD_SHA}" ] || [ -z "${PR_BASE_SHA}" ]; then
+            echo "::error::Reusable workflow requires pull_request event with base and head SHAs."
+            exit 1
+          fi
+          if ! [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || ! [[ "${PR_HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Expected 40-char lowercase hex base and head SHAs."
+            exit 1
+          fi
+          actual_sha="$(git -C "${GITHUB_WORKSPACE}" rev-parse HEAD)"
+          if [ "${actual_sha}" != "${PR_HEAD_SHA}" ]; then
+            echo "::error::Checked-out HEAD (${actual_sha}) does not match pull_request.head.sha (${PR_HEAD_SHA})."
+            exit 1
+          fi
+          if ! git -C "${GITHUB_WORKSPACE}" cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null \
+            || ! git -C "${GITHUB_WORKSPACE}" merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}" >/dev/null 2>&1; then
+            if [ -n "${GITHUB_TOKEN:-}" ]; then
+              basic_auth="$(python3 -I -c 'import base64,os; print(base64.b64encode(("x-access-token:" + os.environ["GITHUB_TOKEN"]).encode("utf-8")).decode("ascii"))')"
+              printf '::add-mask::%s\n' "${basic_auth}"
+              GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader" \
+                GIT_CONFIG_VALUE_0="Authorization: basic ${basic_auth}" \
+                git -C "${GITHUB_WORKSPACE}" fetch --quiet --filter=blob:none --no-tags origin "${PR_BASE_SHA}" "${PR_HEAD_SHA}"
+              unset basic_auth
+            else
+              git -C "${GITHUB_WORKSPACE}" fetch --quiet --filter=blob:none --no-tags origin "${PR_BASE_SHA}" "${PR_HEAD_SHA}"
+            fi
+          fi
+          if ! git -C "${GITHUB_WORKSPACE}" cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+            echo "::error::PR base commit (${PR_BASE_SHA}) is not available in local git history."
+            exit 1
+          fi
+          if ! git -C "${GITHUB_WORKSPACE}" merge-base "${PR_BASE_SHA}" "${PR_HEAD_SHA}" >/dev/null 2>&1; then
+            echo "::error::Could not determine git merge-base between PR base (${PR_BASE_SHA}) and head (${PR_HEAD_SHA})."
+            exit 1
+          fi
+          dirty_status="$(git -C "${GITHUB_WORKSPACE}" status --porcelain)"
+          if [ -n "${dirty_status}" ]; then
+            echo "::error::Git worktree is dirty before static extraction; failing closed."
+            exit 1
+          fi
+
+      - name: "Set up Python for zero-dependency Lapisa extractor"
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: "Checkout pinned lapisa-io/lapisa-action extractor into runner.temp"
+        shell: bash
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          LAPISA_ACTION_REF: ${{ inputs.action-ref }}
+        run: |
+          set -euo pipefail
+          set +x
+          cd "${RUNNER_TEMP}"
+          unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
+
+          # Resolve an immutable 40-hex commit SHA of lapisa-io/lapisa-action in ALL modes.
+          # 1) Check github.workflow_ref directly.
+          # 2) For cross-repo workflow_call, inspect OIDC job_workflow_ref claim.
+          # 3) Fallback to an explicit validated 40-hex action-ref input (e.g. local/dry-run testing).
+          # Never fall back to mutable branch or tag refs.
+          lapisa_ref="$(python3 -I - "${WORKFLOW_REF}" <<'PY'
+          import re, sys
+          ref = sys.argv[1]
+          m = re.fullmatch(
+              r"lapisa-io/lapisa-action/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@([0-9a-f]{40})",
+              ref,
+          )
+          print(m.group(1) if m else "")
+          PY
+          )"
+
+          if [ -z "${lapisa_ref}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            ref_aud_enc="$(python3 -I -c 'import urllib.parse; print(urllib.parse.quote("https://github.com/lapisa-io/lapisa-action", safe=""))')"
+            ref_oidc_json="$(curl --silent --show-error --fail --no-location \
+              --connect-timeout 10 --max-time 30 \
+              -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ref_aud_enc}")"
+            ref_oidc_tok="$(printf '%s' "${ref_oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            printf '::add-mask::%s\n' "${ref_oidc_tok}"
+            lapisa_ref="$(REF_OIDC_TOK="${ref_oidc_tok}" python3 -I -c '
+          import base64, json, os, re
+          tok = os.environ.get("REF_OIDC_TOK", "").strip()
+          parts = tok.split(".")
+          if len(parts) < 2:
+              print("")
+              raise SystemExit(0)
+          pad = "=" * (-len(parts[1]) % 4)
+          try:
+              claims = json.loads(base64.urlsafe_b64decode(parts[1] + pad).decode("utf-8"))
+          except Exception:
+              print("")
+              raise SystemExit(0)
+          jref = str(claims.get("job_workflow_ref") or "") if isinstance(claims, dict) else ""
+          m = re.fullmatch(
+              r"lapisa-io/lapisa-action/\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml@([0-9a-f]{40})",
+              jref,
+          )
+          print(m.group(1) if m else "")
+          ')"
+          fi
+
+          if [ -z "${lapisa_ref}" ] && [ -n "${LAPISA_ACTION_REF:-}" ]; then
+            if [[ "${LAPISA_ACTION_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+              lapisa_ref="${LAPISA_ACTION_REF}"
+            else
+              echo "::error::Invalid action-ref input; expected a 40-char lowercase hex commit SHA."
+              exit 1
+            fi
+          fi
+
+          if ! [[ "${lapisa_ref}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not resolve pinned 40-hex commit SHA for lapisa-io/lapisa-action; pin caller workflow to a full 40-hex SHA or pass a 40-hex action-ref for local/dry-run testing."
+            exit 1
+          fi
+
+          LAPISA_ACTION_DIR="${RUNNER_TEMP}/lapisa-action"
+          rm -rf "${LAPISA_ACTION_DIR}"
+          mkdir -p "${LAPISA_ACTION_DIR}"
+          git -C "${LAPISA_ACTION_DIR}" init --quiet
+          git -C "${LAPISA_ACTION_DIR}" fetch --quiet --depth=1 --no-tags \
+            "https://github.com/lapisa-io/lapisa-action.git" "${lapisa_ref}"
+          git -C "${LAPISA_ACTION_DIR}" checkout --quiet --detach FETCH_HEAD
+
+          checked_sha="$(git -C "${LAPISA_ACTION_DIR}" rev-parse HEAD)"
+          if [ "${checked_sha}" != "${lapisa_ref}" ]; then
+            echo "::error::lapisa-action checkout SHA mismatch (${checked_sha} != ${lapisa_ref})."
+            exit 1
+          fi
+
+          if [ ! -d "${LAPISA_ACTION_DIR}/extractor/src/lapisa_extract" ]; then
+            echo "::error::Checked-out lapisa-action ref does not contain extractor/src/lapisa_extract."
+            exit 1
+          fi
+
+      - name: "Extract PR dependency usage faces and upload to Lapisa Oracle"
+        shell: bash
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          LAPISA_DRY_RUN: ${{ inputs.dry-run }}
+          LAPISA_MAX_TARGETS: ${{ inputs.max-targets }}
+          LAPISA_OUT_DIR: ${{ runner.temp }}/lapisa-faces
+          LAPISA_RECEIPT_PATH: ${{ runner.temp }}/lapisa-oracle-receipt.json
+        run: |
+          set -euo pipefail
+          set +x
+          cd "${RUNNER_TEMP}"
+          unset PYTHONPATH PYTHONSTARTUP PYTHONHOME
+
+          ORACLE_URL="https://oracle.lapisa.io/v1/oracle/usage-face"
+          ORACLE_AUDIENCE="https://oracle.lapisa.io"
+          EXTRACTOR_SRC="${RUNNER_TEMP}/lapisa-action/extractor/src"
+
+          rm -rf "${LAPISA_OUT_DIR}" "${LAPISA_RECEIPT_PATH}"
+
+          # Run zero-dependency stdlib extractor in isolated Python mode (-I).
+          python3 -I - "${EXTRACTOR_SRC}" \
+            pr \
+            --repo "${GITHUB_WORKSPACE}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --head-sha "${PR_HEAD_SHA}" \
+            --out-dir "${LAPISA_OUT_DIR}" \
+            --max-targets "${LAPISA_MAX_TARGETS}" <<'PY'
+          import runpy
+          import sys
+
+          src_dir = sys.argv.pop(1)
+          sys.path.insert(0, src_dir)
+          runpy.run_module("lapisa_extract", run_name="__main__", alter_sys=True)
+          PY
+
+          MANIFEST_PATH="${LAPISA_OUT_DIR}/manifest.json"
+          extracted_count="$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1], encoding="utf-8"))["extracted"]))' "${MANIFEST_PATH}")"
+
+          if [ "${extracted_count}" -eq 0 ]; then
+            echo "::notice::No supported dependency manifest changes detected; skipping Lapisa Mode B."
+            exit 0
+          fi
+
+          python3 -I - "${MANIFEST_PATH}" <<'PY'
+          import json
+          import sys
+
+          def _esc(val: object) -> str:
+              return str(val).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          print(
+              f"Lapisa Mode B detected={manifest['total_detected']} "
+              f"extracted={manifest['extracted']} truncated={manifest['truncated']}"
+          )
+          for entry in manifest["faces"]:
+              print(
+                  f"  - {_esc(entry['ecosystem'])}:{_esc(entry['package'])} "
+                  f"({_esc(entry.get('from_version'))} -> {_esc(entry.get('to_version'))}) "
+                  f"digest={_esc(entry['content_digest'])}"
+              )
+          PY
+
+          if [ "${LAPISA_DRY_RUN}" = "true" ]; then
+            echo "Dry-run enabled: skipping Oracle upload."
+            exit 0
+          fi
+
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::GitHub OIDC token endpoint unavailable (ensure id-token: write; fork PRs do not receive OIDC tokens)."
+            exit 1
+          fi
+
+          audience_enc="$(python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "${ORACLE_AUDIENCE}")"
+
+          # Read extracted face filenames safely (one per line).
+          mapfile -t face_files < <(python3 -I - "${MANIFEST_PATH}" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          for entry in manifest["faces"]:
+              fname = entry["file"]
+              if "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(".usage-face-v1.json"):
+                  raise SystemExit(f"unsafe face filename in manifest: {fname!r}")
+              print(fname)
+          PY
+          )
+
+          for face_file in "${face_files[@]}"; do
+            face_path="${LAPISA_OUT_DIR}/${face_file}"
+            rm -f "${LAPISA_RECEIPT_PATH}"
+
+            # Mint a fresh single-use OIDC JWT per POST (Oracle enforces single-use jti replay protection).
+            oidc_json="$(curl --silent --show-error --fail --no-location \
+              --connect-timeout 10 --max-time 30 \
+              -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${audience_enc}")"
+            oidc_token="$(printf '%s' "${oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            printf '::add-mask::%s\n' "${oidc_token}"
+
+            http_code="$(curl --silent --show-error --no-location \
+              --connect-timeout 10 --max-time 30 -X POST \
+              -H "Content-Type: application/json" \
+              -K <(printf 'header = "Authorization: Bearer %s"\n' "${oidc_token}") \
+              --data-binary "@${face_path}" \
+              -o "${LAPISA_RECEIPT_PATH}" \
+              -w '%{http_code}' \
+              "${ORACLE_URL}")"
+
+            if [ "${http_code}" != "202" ] && [ "${http_code}" != "200" ]; then
+              echo "::error::Lapisa Oracle returned HTTP ${http_code} for ${face_file} (redirects disabled)."
+              stop_token="$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')"
+              echo "::stop-commands::${stop_token}"
+              python3 -I - "${LAPISA_RECEIPT_PATH}" "${http_code}" <<'PY' || true
+          import json
+          import sys
+
+          path, code = sys.argv[1], sys.argv[2]
+          try:
+              with open(path, encoding="utf-8") as fh:
+                  err = json.load(fh)
+          except Exception:
+              raise SystemExit(0)
+          if not isinstance(err, dict):
+              raise SystemExit(0)
+          def _one_line(val: object) -> str:
+              return str(val).replace("\r", " ").replace("\n", " ")
+          code_name = _one_line(err.get("error") or "unknown_error")
+          msg = _one_line(err.get("message") or "")
+          setup_url = _one_line(err.get("setup_url") or "")
+          if setup_url:
+              print(f"Lapisa remediation (HTTP {code}, {code_name}): install or enable the Lapisa GitHub App at {setup_url}", file=sys.stderr)
+          elif msg:
+              print(f"Lapisa remediation (HTTP {code}, {code_name}): {msg}", file=sys.stderr)
+          PY
+              cat "${LAPISA_RECEIPT_PATH}" >&2 || true
+              echo "" >&2
+              echo "::${stop_token}::"
+              exit 1
+            fi
+
+            python3 -I - "${face_path}" "${LAPISA_RECEIPT_PATH}" "${http_code}" <<'PY'
+          import json
+          import sys
+
+          def _escape_cmd(value: object) -> str:
+              return (
+                  str(value)
+                  .replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+
+          with open(sys.argv[1], encoding="utf-8") as fh:
+              local_face = json.load(fh)
+          with open(sys.argv[2], encoding="utf-8") as fh:
+              receipt = json.load(fh)
+          http_code = sys.argv[3]
+          if not isinstance(receipt, dict):
+              raise SystemExit("Oracle receipt must be a JSON object")
+          if (
+              not local_face.get("content_digest")
+              or receipt.get("content_digest") != local_face.get("content_digest")
+          ):
+              raise SystemExit("Oracle receipt content_digest does not match local usage-face-v1.json")
+          pkg = _escape_cmd(local_face.get("target", {}).get("package", "unknown"))
+          status = receipt.get("status")
+          if http_code == "202":
+              job_id = receipt.get("job_id")
+              if status != "queued" or not job_id:
+                  raise SystemExit("Unexpected HTTP 202 Oracle receipt")
+              print(f"Lapisa Mode B queued for {pkg} (job_id={_escape_cmd(job_id)}); lapisa-io[bot] will publish asynchronously.")
+              raise SystemExit(0)
+          if status == "skipped":
+              reason = _escape_cmd(receipt.get("reason") or "policy_skipped")
+              print(f"::notice::Lapisa skipped {pkg}: {reason}")
+              raise SystemExit(0)
+          if status not in ("accepted", "fail_closed"):
+              raise SystemExit("Unexpected Oracle receipt status")
+          print(f"Lapisa Oracle receipt verified for {pkg}: status={_escape_cmd(status)} digest={_escape_cmd(receipt['content_digest'])}")
+          PY
+          done
