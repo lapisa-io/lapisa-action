@@ -121,11 +121,12 @@ jobs:
           )"
 
           if [ -z "${lapisa_ref}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            ref_aud_enc="$(python3 -I -c 'import urllib.parse; print(urllib.parse.quote("https://github.com/lapisa-io/lapisa-action", safe=""))')"
+            # Request default caller-scoped OIDC token (never valid for oracle.lapisa.io) solely to read job_workflow_ref.
             ref_oidc_json="$(curl --silent --show-error --fail --no-location \
               --connect-timeout 10 --max-time 30 \
+              -H "Accept: application/json; api-version=2.0" \
               -K <(printf 'header = "Authorization: bearer %s"\n' "${ACTIONS_ID_TOKEN_REQUEST_TOKEN}") \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${ref_aud_enc}")"
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}")"
             ref_oidc_tok="$(printf '%s' "${ref_oidc_json}" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
             printf '::add-mask::%s\n' "${ref_oidc_tok}"
             lapisa_ref="$(REF_OIDC_TOK="${ref_oidc_tok}" python3 -I -c '
