@@ -1,0 +1,16 @@
+.github/workflows/extract-face.yml
+  h_093079bc0942b8 111,114,116
+.github/workflows/review.yml
+  h_093079bc0942b8 124,127,129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c1fee3bad79d89adcccca3a3b8e6cea4cd3088ac",
+  "prompts": {},
+  "humans": {
+    "h_093079bc0942b8": {
+      "author": "BlueT - Matthew Lien - 練喆明 <BlueT@BlueT.org>"
+    }
+  }
+}
